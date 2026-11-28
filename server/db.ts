@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import type {
   AIModelConfig,
@@ -232,6 +233,15 @@ function seedInitialData(): void {
 
   const providers = [
     {
+      id: 'local-ffmpeg',
+      name: 'PIXORA FFmpeg Motion Engine (Local Server)',
+      adapter_type: 'local-ffmpeg',
+      endpoint_url: null,
+      env_key_name: 'FFMPEG_LOCAL',
+      enabled: 1,
+      is_free_tier_supported: 1,
+    },
+    {
       id: 'google-veo',
       name: 'Google Gemini / Veo (Omni Flash)',
       adapter_type: 'gemini-omni',
@@ -288,6 +298,30 @@ function seedInitialData(): void {
   }
 
   const models = [
+    {
+      id: 'ffmpeg-motion-renderer',
+      provider_id: 'local-ffmpeg',
+      name: 'PIXORA FFmpeg Motion Engine (Free)',
+      description:
+        'Built-in server FFmpeg engine that animates uploaded JPG, PNG, and WEBP reference frames with smooth Ken Burns camera motion, fades, and custom aspect ratios into H.264 MP4.',
+      tier: 'free',
+      enabled: 1,
+      supported_modes: [
+        'image-to-video',
+        'multi-image-to-video',
+        'image-sequence',
+        'first-last-frame',
+        'product-ad',
+        'fashion-commercial',
+        'cinematic',
+        'ai-story',
+      ],
+      supported_resolutions: ['480p', '720p', '1080p'],
+      supported_aspect_ratios: ['16:9', '9:16', '1:1', '4:5', '3:4', '4:3', '21:9', 'custom'],
+      max_clip_seconds: 15,
+      supports_multi_scene_extension: 1,
+      usage_limit_note: 'Free built-in rendering for uploaded images (no paid AI key required). Upload 1–6 images to generate.',
+    },
     {
       id: 'gemini-omni-1.2-flash',
       provider_id: 'google-veo',
@@ -490,6 +524,18 @@ export function logSystemError(
   ).run(id, userId ?? null, jobId ?? null, source, message, details ?? null, new Date().toISOString());
 }
 
+let localFfmpegInstalled: boolean | null = null;
+function hasLocalFfmpeg(): boolean {
+  if (localFfmpegInstalled !== null) return localFfmpegInstalled;
+  try {
+    const res = spawnSync('ffmpeg', ['-version'], { timeout: 3000 });
+    localFfmpegInstalled = res.status === 0;
+  } catch {
+    localFfmpegInstalled = false;
+  }
+  return localFfmpegInstalled;
+}
+
 export function getProvidersWithHealth(): AIProviderConfig[] {
   const rows = db.prepare('SELECT * FROM ai_providers ORDER BY id ASC').all();
   return rows.map((row) => {
@@ -502,10 +548,15 @@ export function getProvidersWithHealth(): AIProviderConfig[] {
     let hasCredentialConfigured = false;
     let statusMessage = '';
 
-    if (adapterType === 'gemini-omni') {
+    if (adapterType === 'local-ffmpeg') {
+      hasCredentialConfigured = hasLocalFfmpeg();
+      statusMessage = hasCredentialConfigured
+        ? 'FFmpeg binary active on server — ready for free image-to-video & sequence MP4 rendering.'
+        : 'FFmpeg binary not detected on host.';
+    } else if (adapterType === 'gemini-omni') {
       hasCredentialConfigured = hasEnvKey || hasDbKey;
       statusMessage = hasCredentialConfigured
-        ? 'GEMINI_API_KEY detected (requires billing-enabled key for Veo/Omni video).'
+        ? 'GEMINI_API_KEY detected (requires a billing-enabled Paid key for Veo/Omni video; Free tier has 0 Veo quota).'
         : 'Missing GEMINI_API_KEY in server environment.';
     } else if (adapterType === 'huggingface') {
       hasCredentialConfigured = hasEnvKey || hasDbKey;

@@ -99,18 +99,38 @@ export function csrfProtection(req: Request, res: Response, next: NextFunction):
     next();
     return;
   }
-  // If using Bearer auth header explicitly, CSRF cookie attacks do not apply.
+  // Bearer token requests and explicit XHR requests are not vulnerable to standard form CSRF.
   const authHeader = req.headers.authorization;
   if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
     next();
     return;
   }
+  if (req.headers['x-requested-with'] === 'XMLHttpRequest') {
+    next();
+    return;
+  }
   const origin = req.headers.origin;
-  const host = (req.headers['x-forwarded-host'] as string | undefined) || req.headers.host;
-  if (origin && host) {
+  const rawForwarded = req.headers['x-forwarded-host'];
+  const forwardedHost =
+    typeof rawForwarded === 'string'
+      ? rawForwarded.split(',')[0].trim()
+      : Array.isArray(rawForwarded)
+      ? rawForwarded[0]?.trim()
+      : undefined;
+  const allowedHosts = new Set<string>();
+  if (forwardedHost) allowedHosts.add(forwardedHost);
+  if (req.headers.host) allowedHosts.add(req.headers.host);
+  if (process.env.APP_URL) {
+    try {
+      allowedHosts.add(new URL(process.env.APP_URL).host);
+    } catch {
+      // ignore invalid APP_URL
+    }
+  }
+  if (origin && allowedHosts.size > 0) {
     try {
       const originHost = new URL(origin).host;
-      if (originHost !== host) {
+      if (!allowedHosts.has(originHost)) {
         res.status(403).json({ error: 'Cross-origin request rejected.' });
         return;
       }

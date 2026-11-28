@@ -846,11 +846,6 @@ async function startServer() {
       return;
     }
 
-    if (!promptSpec?.mainPrompt?.trim()) {
-      res.status(400).json({ error: 'Main prompt is required.' });
-      return;
-    }
-
     const models = getModelsWithAvailability();
     const selectedModel = models.find((m) => m.id === modelId);
     if (!selectedModel) {
@@ -867,6 +862,52 @@ async function startServer() {
       res.status(400).json({
         error: `Model "${selectedModel.name}" does not support "${targetMode}" mode.`,
       });
+      return;
+    }
+
+    const refIds = Array.isArray(referenceMediaIds) ? referenceMediaIds : [];
+    const referenceMedia: Array<{ filePath: string; mimeType: string; kind: 'image' | 'video' | 'audio' }> = [];
+    for (const mid of refIds) {
+      const mRow = db
+        .prepare('SELECT * FROM uploaded_media WHERE id = ? AND user_id = ?')
+        .get(mid, user.id);
+      if (mRow) {
+        referenceMedia.push({
+          filePath: resolveSafePath(MEDIA_DIR, String(mRow.filename)),
+          mimeType: String(mRow.mime_type),
+          kind: mRow.kind as 'image' | 'video' | 'audio',
+        });
+      }
+    }
+
+    const safePromptSpec: AdvancedPromptSpec = {
+      mainPrompt: promptSpec?.mainPrompt?.trim() || '',
+      negativePrompt: promptSpec?.negativePrompt || '',
+      cameraMovement: promptSpec?.cameraMovement || 'Slow cinematic dolly-in',
+      cameraAngle: promptSpec?.cameraAngle || 'Eye-level 35mm',
+      motionIntensity: promptSpec?.motionIntensity || 'moderate',
+      lighting: promptSpec?.lighting || '',
+      visualStyle: promptSpec?.visualStyle || '',
+      sceneDescription: promptSpec?.sceneDescription || '',
+      characterConsistency: promptSpec?.characterConsistency || '',
+      productConsistency: promptSpec?.productConsistency || '',
+      background: promptSpec?.background || '',
+      soundInstructions: promptSpec?.soundInstructions || '',
+    };
+
+    if (selectedModel.providerId === 'local-ffmpeg') {
+      const refImages = referenceMedia.filter((m) => m.kind === 'image');
+      if (refImages.length === 0) {
+        res.status(400).json({
+          error: 'Upload and select at least 1 reference image (JPG, PNG, or WEBP) to render with PIXORA FFmpeg Motion Engine.',
+        });
+        return;
+      }
+      if (!safePromptSpec.mainPrompt) {
+        safePromptSpec.mainPrompt = `Motion Render (${refImages.length} frame${refImages.length > 1 ? 's' : ''})`;
+      }
+    } else if (!safePromptSpec.mainPrompt) {
+      res.status(400).json({ error: 'Main prompt is required.' });
       return;
     }
 
@@ -902,21 +943,6 @@ async function startServer() {
       return;
     }
 
-    const refIds = Array.isArray(referenceMediaIds) ? referenceMediaIds : [];
-    const referenceMedia: Array<{ filePath: string; mimeType: string; kind: 'image' | 'video' | 'audio' }> = [];
-    for (const mid of refIds) {
-      const mRow = db
-        .prepare('SELECT * FROM uploaded_media WHERE id = ? AND user_id = ?')
-        .get(mid, user.id);
-      if (mRow) {
-        referenceMedia.push({
-          filePath: resolveSafePath(MEDIA_DIR, String(mRow.filename)),
-          mimeType: String(mRow.mime_type),
-          kind: mRow.kind as 'image' | 'video' | 'audio',
-        });
-      }
-    }
-
     const isLongVideo = safeDuration > selectedModel.maxClipSeconds;
     const jobId = crypto.randomUUID();
     const now = new Date().toISOString();
@@ -924,7 +950,7 @@ async function startServer() {
     db.prepare(
       `INSERT INTO generation_jobs
        (id, user_id, project_id, mode, model_id, provider_id, status, duration_seconds, resolution, aspect_ratio, custom_width, custom_height, prompt_spec_json, reference_media_ids_json, is_long_video, scene_count, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'processing', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       jobId,
       user.id,
@@ -937,7 +963,7 @@ async function startServer() {
       targetAspect,
       customWidth || null,
       customHeight || null,
-      JSON.stringify(promptSpec),
+      JSON.stringify(safePromptSpec),
       JSON.stringify(refIds),
       isLongVideo ? 1 : 0,
       isLongVideo ? Math.ceil(safeDuration / selectedModel.maxClipSeconds) : 1,
@@ -947,40 +973,81 @@ async function startServer() {
 
     db.prepare('UPDATE users SET daily_jobs_used = daily_jobs_used + 1 WHERE id = ?').run(user.id);
 
-    // Helper to execute single clip through the real adapter
-    const runAdapter = async (
-      clipSpec: AdvancedPromptSpec,
-      clipDuration: number,
-      prevInteractionId?: string | null
-    ) => {
-      if (selectedModel.providerId === 'google-veo') {
-        return generateClipWithGeminiOmni({
-          modelId: selectedModel.id,
-          providerId: selectedModel.providerId,
-          mode: targetMode,
-          promptSpec: clipSpec,
-          durationSeconds: clipDuration,
-          resolution: targetResolution,
-          aspectRatio: targetAspect,
-          customWidth,
-          customHeight,
-          referenceMedia,
-          previousInteractionId: prevInteractionId,
-        });
-      }
-      if (selectedModel.providerId === 'huggingface-open') {
-        return generateClipWithHuggingFace({
-          modelId: selectedModel.id,
-          providerId: selectedModel.providerId,
-          mode: targetMode,
-          promptSpec: clipSpec,
-          durationSeconds: clipDuration,
-          resolution: targetResolution,
-          aspectRatio: targetAspect,
-          referenceMedia,
-        });
-      }
-      if (selectedModel.providerId === 'self-hosted-gpu') {
+    const queuedJob = db.prepare('SELECT * FROM generation_jobs WHERE id = ?').get(jobId)!;
+    res.status(202).json({ job: mapJobRow(queuedJob, true) });
+
+    // Background execution pipeline so HTTP requests never time out behind proxies
+    void (async () => {
+      const runAdapter = async (
+        clipSpec: AdvancedPromptSpec,
+        clipDuration: number,
+        prevInteractionId?: string | null
+      ) => {
+        if (selectedModel.providerId === 'local-ffmpeg') {
+          const imagePaths = referenceMedia.filter((m) => m.kind === 'image').map((m) => m.filePath);
+          const audioPath = referenceMedia.find((m) => m.kind === 'audio')?.filePath || null;
+          const rendered = await renderImageSequenceWithFfmpeg({
+            imagePaths,
+            totalDurationSeconds: clipDuration,
+            resolution: targetResolution === '480p' ? '480p' : targetResolution === '1080p' ? '1080p' : '720p',
+            aspectRatio: targetAspect,
+            customWidth,
+            customHeight,
+            motionIntensity: clipSpec.motionIntensity,
+            audioPath,
+          });
+          const buf = fs.readFileSync(rendered.filePath);
+          fs.unlinkSync(rendered.filePath);
+          return {
+            buffer: buf,
+            mimeType: 'video/mp4',
+            providerMeta: `local-ffmpeg (${imagePaths.length} frame(s), ${targetResolution}, ${targetAspect})`,
+          };
+        }
+        if (selectedModel.providerId === 'google-veo') {
+          return generateClipWithGeminiOmni({
+            modelId: selectedModel.id,
+            providerId: selectedModel.providerId,
+            mode: targetMode,
+            promptSpec: clipSpec,
+            durationSeconds: clipDuration,
+            resolution: targetResolution,
+            aspectRatio: targetAspect,
+            customWidth,
+            customHeight,
+            referenceMedia,
+            previousInteractionId: prevInteractionId,
+          });
+        }
+        if (selectedModel.providerId === 'huggingface-open') {
+          return generateClipWithHuggingFace({
+            modelId: selectedModel.id,
+            providerId: selectedModel.providerId,
+            mode: targetMode,
+            promptSpec: clipSpec,
+            durationSeconds: clipDuration,
+            resolution: targetResolution,
+            aspectRatio: targetAspect,
+            referenceMedia,
+          });
+        }
+        if (selectedModel.providerId === 'self-hosted-gpu') {
+          return generateClipWithExternalEndpoint(
+            {
+              modelId: selectedModel.id,
+              providerId: selectedModel.providerId,
+              mode: targetMode,
+              promptSpec: clipSpec,
+              durationSeconds: clipDuration,
+              resolution: targetResolution,
+              aspectRatio: targetAspect,
+              customWidth,
+              customHeight,
+              referenceMedia,
+            },
+            'gpu-worker'
+          );
+        }
         return generateClipWithExternalEndpoint(
           {
             modelId: selectedModel.id,
@@ -993,190 +1060,173 @@ async function startServer() {
             customWidth,
             customHeight,
             referenceMedia,
+            customEndpointUrl: user.customEndpointUrl,
           },
-          'gpu-worker'
+          'custom-rest'
         );
-      }
-      return generateClipWithExternalEndpoint(
-        {
-          modelId: selectedModel.id,
-          providerId: selectedModel.providerId,
-          mode: targetMode,
-          promptSpec: clipSpec,
-          durationSeconds: clipDuration,
-          resolution: targetResolution,
-          aspectRatio: targetAspect,
-          customWidth,
-          customHeight,
-          referenceMedia,
-          customEndpointUrl: user.customEndpointUrl,
-        },
-        'custom-rest'
-      );
-    };
+      };
 
-    try {
-      if (!isLongVideo) {
-        const result = await runAdapter(promptSpec, safeDuration);
+      try {
+        if (!isLongVideo) {
+          db.prepare("UPDATE generation_jobs SET status = 'processing', updated_at = ? WHERE id = ?").run(
+            new Date().toISOString(),
+            jobId
+          );
+          const result = await runAdapter(safePromptSpec, safeDuration);
+          const videoId = crypto.randomUUID();
+          const videoFilename = `pixora_gen_${Date.now()}_${videoId.slice(0, 8)}.mp4`;
+          const videoPath = resolveSafePath(VIDEOS_DIR, videoFilename);
+          fs.writeFileSync(videoPath, result.buffer);
+          const videoUrl = `/storage/videos/${videoFilename}`;
+
+          db.prepare(
+            `INSERT INTO generated_videos (id, user_id, project_id, job_id, title, filename, url, mime_type, duration_seconds, resolution, aspect_ratio, size_bytes, source_type, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ).run(
+            videoId,
+            user.id,
+            projectId || null,
+            jobId,
+            safePromptSpec.mainPrompt.slice(0, 90),
+            videoFilename,
+            videoUrl,
+            result.mimeType,
+            safeDuration,
+            targetResolution,
+            targetAspect,
+            result.buffer.length,
+            selectedModel.providerId === 'local-ffmpeg' ? 'ffmpeg-sequence' : 'ai-provider',
+            new Date().toISOString()
+          );
+
+          db.prepare(
+            `UPDATE generation_jobs SET status = 'completed', output_video_id = ?, output_video_url = ?, provider_response_meta = ?, updated_at = ? WHERE id = ?`
+          ).run(videoId, videoUrl, result.providerMeta, new Date().toISOString(), jobId);
+          return;
+        }
+
+        // Multi-scene storyboard generation + FFmpeg merge
+        db.prepare("UPDATE generation_jobs SET status = 'planning', updated_at = ? WHERE id = ?").run(
+          new Date().toISOString(),
+          jobId
+        );
+        const plannedScenes = await planStoryboardScenesWithGemini(
+          safePromptSpec,
+          safeDuration,
+          selectedModel.maxClipSeconds
+        );
+
+        db.prepare("UPDATE generation_jobs SET status = 'processing', scene_count = ?, updated_at = ? WHERE id = ?").run(
+          plannedScenes.length,
+          new Date().toISOString(),
+          jobId
+        );
+
+        const insertScene = db.prepare(
+          `INSERT INTO storyboard_scenes (id, job_id, scene_index, title, duration_seconds, prompt, camera_direction, lighting_note, sound_cue, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`
+        );
+        const sceneRows: Array<{ id: string; sceneIndex: number; prompt: string; durationSeconds: number }> = [];
+        for (const s of plannedScenes) {
+          const sid = crypto.randomUUID();
+          insertScene.run(
+            sid,
+            jobId,
+            s.sceneIndex,
+            s.title,
+            s.durationSeconds,
+            s.prompt,
+            s.cameraDirection,
+            s.lightingNote,
+            s.soundCue
+          );
+          sceneRows.push({
+            id: sid,
+            sceneIndex: s.sceneIndex,
+            prompt: s.prompt,
+            durationSeconds: s.durationSeconds,
+          });
+        }
+
+        const clipPaths: string[] = [];
+        let prevInteractionId: string | null = null;
+
+        for (const sc of sceneRows) {
+          db.prepare("UPDATE storyboard_scenes SET status = 'processing' WHERE id = ?").run(sc.id);
+          const sceneSpec: AdvancedPromptSpec = {
+            ...safePromptSpec,
+            mainPrompt: sc.prompt,
+          };
+          const clipRes = await runAdapter(
+            sceneSpec,
+            Math.min(selectedModel.maxClipSeconds, sc.durationSeconds),
+            prevInteractionId
+          );
+          prevInteractionId = clipRes.interactionId ?? null;
+
+          const clipFilename = `scene_${jobId.slice(0, 8)}_${sc.sceneIndex}.mp4`;
+          const clipPath = resolveSafePath(VIDEOS_DIR, clipFilename);
+          fs.writeFileSync(clipPath, clipRes.buffer);
+          const clipUrl = `/storage/videos/${clipFilename}`;
+          clipPaths.push(clipPath);
+
+          db.prepare(
+            "UPDATE storyboard_scenes SET status = 'completed', clip_media_url = ? WHERE id = ?"
+          ).run(clipUrl, sc.id);
+        }
+
+        db.prepare("UPDATE generation_jobs SET status = 'merging', updated_at = ? WHERE id = ?").run(
+          new Date().toISOString(),
+          jobId
+        );
+
+        const merged = await compileVideoTimeline({
+          clips: clipPaths.map((p) => ({ filePath: p })),
+          transitionType: 'fade',
+          resolution: targetResolution === '480p' ? '480p' : targetResolution === '1080p' ? '1080p' : '720p',
+        });
+
         const videoId = crypto.randomUUID();
-        const videoFilename = `pixora_gen_${Date.now()}_${videoId.slice(0, 8)}.mp4`;
-        const videoPath = resolveSafePath(VIDEOS_DIR, videoFilename);
-        fs.writeFileSync(videoPath, result.buffer);
-        const videoUrl = `/storage/videos/${videoFilename}`;
-
+        const videoUrl = `/storage/videos/${merged.filename}`;
         db.prepare(
           `INSERT INTO generated_videos (id, user_id, project_id, job_id, title, filename, url, mime_type, duration_seconds, resolution, aspect_ratio, size_bytes, source_type, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ai-provider', ?)`
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'video/mp4', ?, ?, ?, ?, 'ffmpeg-merge', ?)`
         ).run(
           videoId,
           user.id,
           projectId || null,
           jobId,
-          promptSpec.mainPrompt.slice(0, 90),
-          videoFilename,
+          safePromptSpec.mainPrompt.slice(0, 90),
+          merged.filename,
           videoUrl,
-          result.mimeType,
           safeDuration,
           targetResolution,
           targetAspect,
-          result.buffer.length,
+          merged.sizeBytes,
           new Date().toISOString()
         );
 
         db.prepare(
           `UPDATE generation_jobs SET status = 'completed', output_video_id = ?, output_video_url = ?, provider_response_meta = ?, updated_at = ? WHERE id = ?`
-        ).run(videoId, videoUrl, result.providerMeta, new Date().toISOString(), jobId);
-
-        const completedJob = db.prepare('SELECT * FROM generation_jobs WHERE id = ?').get(jobId)!;
-        res.status(201).json({ job: mapJobRow(completedJob, true) });
-        return;
-      }
-
-      // Multi-scene storyboard generation + FFmpeg merge
-      db.prepare("UPDATE generation_jobs SET status = 'planning', updated_at = ? WHERE id = ?").run(
-        new Date().toISOString(),
-        jobId
-      );
-      const plannedScenes = await planStoryboardScenesWithGemini(
-        promptSpec,
-        safeDuration,
-        selectedModel.maxClipSeconds
-      );
-
-      db.prepare('UPDATE generation_jobs SET scene_count = ? WHERE id = ?').run(
-        plannedScenes.length,
-        jobId
-      );
-
-      const insertScene = db.prepare(
-        `INSERT INTO storyboard_scenes (id, job_id, scene_index, title, duration_seconds, prompt, camera_direction, lighting_note, sound_cue, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`
-      );
-      const sceneRows: Array<{ id: string; sceneIndex: number; prompt: string; durationSeconds: number }> = [];
-      for (const s of plannedScenes) {
-        const sid = crypto.randomUUID();
-        insertScene.run(
-          sid,
-          jobId,
-          s.sceneIndex,
-          s.title,
-          s.durationSeconds,
-          s.prompt,
-          s.cameraDirection,
-          s.lightingNote,
-          s.soundCue
+        ).run(
+          videoId,
+          videoUrl,
+          `${selectedModel.id} (${plannedScenes.length} scenes merged via FFmpeg)`,
+          new Date().toISOString(),
+          jobId
         );
-        sceneRows.push({
-          id: sid,
-          sceneIndex: s.sceneIndex,
-          prompt: s.prompt,
-          durationSeconds: s.durationSeconds,
-        });
-      }
-
-      const clipPaths: string[] = [];
-      let prevInteractionId: string | null = null;
-
-      for (const sc of sceneRows) {
-        db.prepare("UPDATE storyboard_scenes SET status = 'processing' WHERE id = ?").run(sc.id);
-        const sceneSpec: AdvancedPromptSpec = {
-          ...promptSpec,
-          mainPrompt: sc.prompt,
-        };
-        const clipRes = await runAdapter(
-          sceneSpec,
-          Math.min(selectedModel.maxClipSeconds, sc.durationSeconds),
-          prevInteractionId
-        );
-        prevInteractionId = clipRes.interactionId ?? null;
-
-        const clipFilename = `scene_${jobId.slice(0, 8)}_${sc.sceneIndex}.mp4`;
-        const clipPath = resolveSafePath(VIDEOS_DIR, clipFilename);
-        fs.writeFileSync(clipPath, clipRes.buffer);
-        const clipUrl = `/storage/videos/${clipFilename}`;
-        clipPaths.push(clipPath);
-
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : 'Video generation failed.';
         db.prepare(
-          "UPDATE storyboard_scenes SET status = 'completed', clip_media_url = ? WHERE id = ?"
-        ).run(clipUrl, sc.id);
+          "UPDATE generation_jobs SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ?"
+        ).run(errMsg, new Date().toISOString(), jobId);
+        // Refund daily quota if provider rejected/failed
+        db.prepare(
+          'UPDATE users SET daily_jobs_used = MAX(0, daily_jobs_used - 1) WHERE id = ?'
+        ).run(user.id);
+        logSystemError('video-generation', errMsg, selectedModel.id, user.id, jobId);
       }
-
-      db.prepare("UPDATE generation_jobs SET status = 'merging', updated_at = ? WHERE id = ?").run(
-        new Date().toISOString(),
-        jobId
-      );
-
-      const merged = await compileVideoTimeline({
-        clips: clipPaths.map((p) => ({ filePath: p })),
-        transitionType: 'fade',
-        resolution: targetResolution === '480p' ? '480p' : targetResolution === '1080p' ? '1080p' : '720p',
-      });
-
-      const videoId = crypto.randomUUID();
-      const videoUrl = `/storage/videos/${merged.filename}`;
-      db.prepare(
-        `INSERT INTO generated_videos (id, user_id, project_id, job_id, title, filename, url, mime_type, duration_seconds, resolution, aspect_ratio, size_bytes, source_type, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'video/mp4', ?, ?, ?, ?, 'ffmpeg-merge', ?)`
-      ).run(
-        videoId,
-        user.id,
-        projectId || null,
-        jobId,
-        promptSpec.mainPrompt.slice(0, 90),
-        merged.filename,
-        videoUrl,
-        safeDuration,
-        targetResolution,
-        targetAspect,
-        merged.sizeBytes,
-        new Date().toISOString()
-      );
-
-      db.prepare(
-        `UPDATE generation_jobs SET status = 'completed', output_video_id = ?, output_video_url = ?, provider_response_meta = ?, updated_at = ? WHERE id = ?`
-      ).run(
-        videoId,
-        videoUrl,
-        `${selectedModel.id} (${plannedScenes.length} scenes merged via FFmpeg)`,
-        new Date().toISOString(),
-        jobId
-      );
-
-      const completedJob = db.prepare('SELECT * FROM generation_jobs WHERE id = ?').get(jobId)!;
-      res.status(201).json({ job: mapJobRow(completedJob, true) });
-    } catch (err) {
-      const errMsg = err instanceof Error ? err.message : 'Video generation failed.';
-      db.prepare(
-        "UPDATE generation_jobs SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ?"
-      ).run(errMsg, new Date().toISOString(), jobId);
-      logSystemError('video-generation', errMsg, selectedModel.id, user.id, jobId);
-
-      const failedJob = db.prepare('SELECT * FROM generation_jobs WHERE id = ?').get(jobId)!;
-      res.status(502).json({
-        error: errMsg,
-        job: mapJobRow(failedJob, true),
-      });
-    }
+    })();
   });
 
   // Generated Videos & FFmpeg Editor Routes

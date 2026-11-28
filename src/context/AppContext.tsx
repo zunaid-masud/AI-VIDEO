@@ -104,6 +104,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const apiFetch = useCallback(
     async <T = unknown>(url: string, init: RequestInit = {}): Promise<T> => {
       const headers = new Headers(init.headers || {});
+      headers.set('X-Requested-With', 'XMLHttpRequest');
       if (token) {
         headers.set('Authorization', `Bearer ${token}`);
       }

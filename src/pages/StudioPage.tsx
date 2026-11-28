@@ -119,6 +119,16 @@ export function StudioPage({
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  const pollTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (pollTimerRef.current !== null) {
+        window.clearTimeout(pollTimerRef.current);
+      }
+    };
+  }, []);
+
   useEffect(() => {
     setMode(studioDraft?.mode || initialMode);
     if (studioDraft?.prompt) {
@@ -126,19 +136,29 @@ export function StudioPage({
     }
   }, [initialMode, studioDraft]);
 
-  // Select default compatible model
+  // Select default compatible model (prefer Free FFmpeg Motion on image-based modes unless user explicitly chose another)
   const compatibleModels = useMemo(() => {
     return models.filter((m) => m.enabled && m.supportedModes.includes(mode));
   }, [models, mode]);
 
   const activeModel = useMemo(() => {
+    const explicit = compatibleModels.find((m) => m.id === selectedModelId);
+    if (explicit) return explicit;
+    const isImageMode =
+      mode === 'image-to-video' ||
+      mode === 'multi-image-to-video' ||
+      mode === 'image-sequence' ||
+      mode === 'first-last-frame';
+    if (isImageMode) {
+      const freeImg = compatibleModels.find((m) => m.available && m.tier === 'free');
+      if (freeImg) return freeImg;
+    }
     return (
-      compatibleModels.find((m) => m.id === selectedModelId) ||
       compatibleModels.find((m) => m.available) ||
       compatibleModels[0] ||
       models[0]
     );
-  }, [compatibleModels, selectedModelId, models]);
+  }, [compatibleModels, selectedModelId, models, mode]);
 
   useEffect(() => {
     if (activeModel) {
@@ -292,19 +312,59 @@ export function StudioPage({
     }
   };
 
+  const pollJobUntilDone = async (jobId: string) => {
+    try {
+      const res = await apiFetch<{ job: GenerationJob }>(`/api/jobs/${jobId}`);
+      const job = res.job;
+      setActiveJob(job);
+
+      if (job.status === 'completed') {
+        setGenerating(false);
+        setStatusNotice('Video generation completed and saved to your Video History.');
+        return;
+      }
+      if (job.status === 'failed') {
+        setGenerating(false);
+        setStatusError(job.errorMessage || 'Video generation failed.');
+        return;
+      }
+
+      pollTimerRef.current = window.setTimeout(() => {
+        void pollJobUntilDone(jobId);
+      }, 1500);
+    } catch (err) {
+      setGenerating(false);
+      setStatusError(err instanceof Error ? err.message : 'Lost connection while tracking job.');
+    }
+  };
+
   const handleGenerate = async () => {
     if (!user) {
+      setStudioDraft({ prompt: spec.mainPrompt, mode });
       navigate('/login');
-      return;
-    }
-    if (!spec.mainPrompt.trim()) {
-      setStatusError('Main prompt is required before generating.');
       return;
     }
     if (!activeModel) {
       setStatusError('No compatible AI model is enabled for this generation mode.');
       return;
     }
+    if (activeModel.providerId === 'local-ffmpeg') {
+      if (selectedMediaIds.length === 0) {
+        setStatusError(
+          'Upload and select at least 1 reference image (JPG, PNG, or WEBP) above to render with PIXORA FFmpeg Motion Engine.'
+        );
+        return;
+      }
+    } else if (!spec.mainPrompt.trim()) {
+      setStatusError('Main prompt is required before generating.');
+      return;
+    }
+
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+
     setGenerating(true);
     setStatusError(null);
     setStatusNotice(null);
@@ -327,10 +387,19 @@ export function StudioPage({
         }),
       });
       setActiveJob(res.job);
-      setStatusNotice('Video generation completed and saved to your Video History.');
+      if (res.job.status === 'completed') {
+        setGenerating(false);
+        setStatusNotice('Video generation completed and saved to your Video History.');
+      } else if (res.job.status === 'failed') {
+        setGenerating(false);
+        setStatusError(res.job.errorMessage || 'Video generation failed.');
+      } else {
+        pollTimerRef.current = window.setTimeout(() => {
+          void pollJobUntilDone(res.job.id);
+        }, 1200);
+      }
     } catch (err) {
       setStatusError(err instanceof Error ? err.message : 'Video generation failed.');
-    } finally {
       setGenerating(false);
     }
   };
@@ -924,7 +993,13 @@ export function StudioPage({
               {generating ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  <span>Synthesizing via {activeModel?.name}...</span>
+                  <span>
+                    {activeJob?.status === 'planning'
+                      ? 'Planning storyboard scenes...'
+                      : activeJob?.status === 'merging'
+                      ? 'Merging scenes via FFmpeg...'
+                      : `Rendering via ${activeModel?.name}...`}
+                  </span>
                 </>
               ) : (
                 <>
@@ -937,9 +1012,36 @@ export function StudioPage({
             {statusError && (
               <div className="flex items-start gap-2.5 rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-200">
                 <AlertCircle className="h-4 w-4 text-rose-400 shrink-0 mt-0.5" />
-                <div className="space-y-1">
+                <div className="space-y-2 min-w-0">
                   <p className="font-medium text-rose-300">Provider / Pipeline Error</p>
-                  <p className="leading-relaxed">{statusError}</p>
+                  <p className="leading-relaxed break-words">{statusError}</p>
+                  {(statusError.includes('Free Tier') ||
+                    statusError.includes('billing-enabled') ||
+                    statusError.includes('429')) && (
+                    <div className="flex flex-wrap gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMode('image-to-video');
+                          setSelectedModelId('ffmpeg-motion-renderer');
+                          setStatusError(null);
+                          setStatusNotice(
+                            'Switched to Image-to-Video with PIXORA FFmpeg Motion Engine (Free). Upload 1+ image(s) on the left and click Generate.'
+                          );
+                        }}
+                        className="rounded-md bg-sky-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-sky-500"
+                      >
+                        Use Free FFmpeg Image-to-Video
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => navigate('/models')}
+                        className="rounded-md border border-white/20 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-white/10"
+                      >
+                        Open Model Hub
+                      </button>
+                    </div>
+                  )}
                 </div>
               </div>
             )}

@@ -144,7 +144,7 @@ export interface SavedPrompt {
 export interface AIProviderConfig {
   id: string;
   name: string;
-  adapterType: 'gemini-omni' | 'huggingface' | 'gpu-worker' | 'custom-rest';
+  adapterType: 'gemini-omni' | 'huggingface' | 'gpu-worker' | 'custom-rest' | 'local-ffmpeg';
   endpointUrl: string | null;
   envKeyName: string;
   hasCredentialConfigured: boolean;

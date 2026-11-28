@@ -49,10 +49,31 @@ export interface CompileTimelineOptions {
   resolution?: '480p' | '720p' | '1080p';
 }
 
-function getTargetDimensions(resolution: string): { width: number; height: number } {
-  if (resolution === '1080p') return { width: 1920, height: 1080 };
-  if (resolution === '480p') return { width: 854, height: 480 };
-  return { width: 1280, height: 720 };
+function getTargetDimensions(
+  resolution: string,
+  aspectRatio?: string,
+  customWidth?: number | null,
+  customHeight?: number | null
+): { width: number; height: number } {
+  if (aspectRatio === 'custom' && customWidth && customHeight) {
+    const w = Math.max(256, Math.min(3840, Math.round(customWidth / 2) * 2));
+    const h = Math.max(256, Math.min(2160, Math.round(customHeight / 2) * 2));
+    return { width: w, height: h };
+  }
+
+  const baseHeight = resolution === '1080p' ? 1080 : resolution === '480p' ? 480 : 720;
+  let ratio = 16 / 9;
+  if (aspectRatio === '9:16') ratio = 9 / 16;
+  else if (aspectRatio === '1:1') ratio = 1;
+  else if (aspectRatio === '4:5') ratio = 4 / 5;
+  else if (aspectRatio === '3:4') ratio = 3 / 4;
+  else if (aspectRatio === '4:3') ratio = 4 / 3;
+  else if (aspectRatio === '21:9') ratio = 21 / 9;
+
+  // Keep output dimensions reasonable and even-numbered for H.264 yuv420p
+  const width = Math.max(256, Math.round((baseHeight * ratio) / 2) * 2);
+  const height = Math.max(256, Math.round(baseHeight / 2) * 2);
+  return { width, height };
 }
 
 function formatSrtTimestamp(seconds: number): string {
@@ -230,8 +251,13 @@ export async function compileVideoTimeline(
 
 export async function renderImageSequenceWithFfmpeg(options: {
   imagePaths: string[];
-  secondsPerImage: number;
-  resolution?: '480p' | '720p' | '1080p';
+  secondsPerImage?: number;
+  totalDurationSeconds?: number;
+  resolution?: '480p' | '720p' | '1080p' | string;
+  aspectRatio?: string;
+  customWidth?: number | null;
+  customHeight?: number | null;
+  motionIntensity?: 'subtle' | 'moderate' | 'dynamic' | 'intense';
   audioPath?: string | null;
 }): Promise<{ filename: string; filePath: string; sizeBytes: number; durationSeconds: number }> {
   const available = await checkFfmpegAvailable();
@@ -244,8 +270,33 @@ export async function renderImageSequenceWithFfmpeg(options: {
 
   const tmpDir = path.join(STORAGE_ROOT, 'tmp', crypto.randomUUID());
   fs.mkdirSync(tmpDir, { recursive: true });
-  const { width, height } = getTargetDimensions(options.resolution || '720p');
-  const perImage = Math.max(2, Math.min(10, options.secondsPerImage || 3));
+  const { width, height } = getTargetDimensions(
+    options.resolution || '720p',
+    options.aspectRatio,
+    options.customWidth,
+    options.customHeight
+  );
+
+  const count = options.imagePaths.length;
+  const perImage = options.totalDurationSeconds
+    ? Math.max(2, Math.min(15, Number((options.totalDurationSeconds / count).toFixed(2))))
+    : Math.max(2, Math.min(15, options.secondsPerImage || 3));
+
+  const zoomRate =
+    options.motionIntensity === 'intense'
+      ? 0.0022
+      : options.motionIntensity === 'dynamic'
+      ? 0.0017
+      : options.motionIntensity === 'subtle'
+      ? 0.0007
+      : 0.0012;
+  const maxZoom =
+    options.motionIntensity === 'intense'
+      ? 1.24
+      : options.motionIntensity === 'dynamic'
+      ? 1.18
+      : 1.12;
+
   const outFilename = `pixora_seq_${Date.now()}_${crypto.randomUUID().slice(0, 8)}.mp4`;
   const outFilePath = resolveSafePath(VIDEOS_DIR, outFilename);
 
@@ -254,7 +305,8 @@ export async function renderImageSequenceWithFfmpeg(options: {
     for (let i = 0; i < options.imagePaths.length; i++) {
       const imgPath = resolveSafePath(STORAGE_ROOT, path.relative(STORAGE_ROOT, options.imagePaths[i]));
       const partPath = path.join(tmpDir, `seq_${i}.mp4`);
-      const frames = perImage * 24;
+      const frames = Math.max(24, Math.round(perImage * 24));
+      const panSign = i % 2 === 0 ? '+' : '-';
       await execFileAsync(
         'ffmpeg',
         [
@@ -264,7 +316,7 @@ export async function renderImageSequenceWithFfmpeg(options: {
           '-i',
           imgPath,
           '-vf',
-          `scale=${width * 2}:${height * 2}:force_original_aspect_ratio=increase,crop=${width * 2}:${height * 2},zoompan=z='min(zoom+0.0012,1.12)':d=${frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=${width}x${height}:fps=24,fade=t=in:st=0:d=0.4,fade=t=out:st=${Math.max(0.5, perImage - 0.4)}:d=0.4`,
+          `scale=${width * 2}:${height * 2}:force_original_aspect_ratio=increase,crop=${width * 2}:${height * 2},zoompan=z='min(zoom+${zoomRate},${maxZoom})':d=${frames}:x='iw/2-(iw/zoom/2)${panSign}(on*0.4)':y='ih/2-(ih/zoom/2)':s=${width}x${height}:fps=24,fade=t=in:st=0:d=0.35,fade=t=out:st=${Math.max(0.5, perImage - 0.35)}:d=0.35`,
           '-t',
           String(perImage),
           '-c:v',
@@ -308,7 +360,7 @@ export async function renderImageSequenceWithFfmpeg(options: {
       filename: outFilename,
       filePath: outFilePath,
       sizeBytes: stats.size,
-      durationSeconds: perImage * options.imagePaths.length,
+      durationSeconds: Math.round(perImage * options.imagePaths.length),
     };
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

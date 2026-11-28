@@ -5,7 +5,7 @@ import { PixoraLogo } from '../components/PixoraLogo.tsx';
 import type { User } from '../types/index.ts';
 
 export function LoginPage() {
-  const { navigate, apiFetch, setAuthSession, settings } = useApp();
+  const { navigate, apiFetch, setAuthSession, settings, studioDraft } = useApp();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
@@ -21,7 +21,11 @@ export function LoginPage() {
         body: JSON.stringify({ email, password }),
       });
       setAuthSession(res.user, res.token);
-      navigate('/dashboard');
+      if (studioDraft) {
+        navigate(studioDraft.mode === 'image-to-video' ? '/image-to-video' : '/studio');
+      } else {
+        navigate('/dashboard');
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Login failed.');
     } finally {
@@ -127,7 +131,7 @@ export function LoginPage() {
 }
 
 export function RegisterPage() {
-  const { navigate, apiFetch, setAuthSession, language, currency } = useApp();
+  const { navigate, apiFetch, setAuthSession, language, currency, studioDraft } = useApp();
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -144,7 +148,11 @@ export function RegisterPage() {
         body: JSON.stringify({ name, email, password, language, currency }),
       });
       setAuthSession(res.user, res.token);
-      navigate('/dashboard');
+      if (studioDraft) {
+        navigate(studioDraft.mode === 'image-to-video' ? '/image-to-video' : '/studio');
+      } else {
+        navigate('/dashboard');
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Registration failed.');
     } finally {

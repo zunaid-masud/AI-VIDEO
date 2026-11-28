@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type {
   AdvancedPromptSpec,
   GenerationMode,
@@ -22,6 +22,62 @@ function getGeminiClient(): GoogleGenAI {
       },
     },
   });
+}
+
+export function formatGeminiErrorMessage(err: unknown, context: 'text' | 'video' = 'text'): string {
+  const raw = err instanceof Error ? err.message : String(err || 'Gemini API error');
+  let clean = raw;
+
+  // Unwrap nested JSON error payloads often returned by Google GenAI REST errors
+  const jsonStart = raw.indexOf('{');
+  if (jsonStart !== -1) {
+    try {
+      const parsed = JSON.parse(raw.slice(jsonStart)) as {
+        error?: { code?: number; message?: string; status?: string };
+      };
+      if (parsed?.error?.message) {
+        const code = parsed.error.code ? `${parsed.error.code} ` : '';
+        clean = `${code}${parsed.error.message}`;
+      }
+    } catch {
+      // keep raw message
+    }
+  }
+
+  const lower = clean.toLowerCase();
+  if (
+    context === 'video' &&
+    (lower.includes('limit: 0') ||
+      lower.includes('free tier') ||
+      lower.includes('429') ||
+      lower.includes('resource_exhausted') ||
+      lower.includes('permission_denied') ||
+      lower.includes('403'))
+  ) {
+    return (
+      `${clean} — Google Omni Flash (Veo) requires a billing-enabled GEMINI_API_KEY (select a Paid API key in AI Studio Settings > Secrets). ` +
+      `For free video generation right now without a paid key, upload 1+ reference image(s) and select "PIXORA FFmpeg Motion Engine (Free)", ` +
+      `or configure HF_API_TOKEN / GPU_WORKER_URL in Admin > Providers.`
+    );
+  }
+
+  return clean;
+}
+
+function isTransientOrUnavailable(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    msg.includes('503') ||
+    msg.includes('unavailable') ||
+    msg.includes('high demand') ||
+    msg.includes('overloaded') ||
+    msg.includes('429') ||
+    msg.includes('timeout')
+  );
+}
+
+async function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 export function buildUnifiedVideoPrompt(spec: AdvancedPromptSpec): string {
@@ -56,55 +112,77 @@ export async function enhancePromptWithGemini(
       ? `Keep technical cinema keywords crisp in English for optimal AI video model comprehension while ensuring scene descriptions are clear.`
       : `Use precise international cinematography terminology.`);
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: `Transform this video concept into a complete 12-part production prompt specification:\n\n"${rawInput.trim()}"`,
-    config: {
-      systemInstruction,
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          mainPrompt: { type: Type.STRING, description: 'Cohesive master cinematic video prompt.' },
-          negativePrompt: { type: Type.STRING, description: 'Artifacts, distortions, and unwanted elements to exclude.' },
-          cameraMovement: { type: Type.STRING, description: 'Specific camera rig motion (e.g., slow dolly-in, orbital Steadicam).' },
-          cameraAngle: { type: Type.STRING, description: 'Framing and focal angle (e.g., low-angle 35mm anamorphic).' },
-          motionIntensity: {
-            type: Type.STRING,
-            enum: ['subtle', 'moderate', 'dynamic', 'intense'],
-          },
-          lighting: { type: Type.STRING, description: 'Key, fill, rim lighting and atmospheric mood.' },
-          visualStyle: { type: Type.STRING, description: 'Color grade, film stock, texture, and visual aesthetic.' },
-          sceneDescription: { type: Type.STRING, description: 'Detailed beat-by-beat physical action inside the shot.' },
-          characterConsistency: { type: Type.STRING, description: 'Wardrobe, facial features, and identity anchor details.' },
-          productConsistency: { type: Type.STRING, description: 'Material finish, silhouette, and brand detail preservation.' },
-          background: { type: Type.STRING, description: 'Set architecture, depth layers, and environmental atmosphere.' },
-          soundInstructions: { type: Type.STRING, description: 'Ambient score, foley sound design, and dialogue cues.' },
-        },
-        required: [
-          'mainPrompt',
-          'negativePrompt',
-          'cameraMovement',
-          'cameraAngle',
-          'motionIntensity',
-          'lighting',
-          'visualStyle',
-          'sceneDescription',
-          'characterConsistency',
-          'productConsistency',
-          'background',
-          'soundInstructions',
-        ],
-      },
-    },
-  });
+  const attempts: Array<{ model: string; thinkingLevel: ThinkingLevel }> = [
+    { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW },
+    { model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL },
+    { model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL },
+  ];
 
-  const rawText = (response.text ?? '').trim();
-  if (!rawText) {
-    throw new Error('Gemini returned an empty prompt enhancement response.');
+  let lastErr: unknown;
+  for (let i = 0; i < attempts.length; i++) {
+    const attempt = attempts[i];
+    try {
+      const response = await ai.models.generateContent({
+        model: attempt.model,
+        contents: `Transform this video concept into a complete 12-part production prompt specification:\n\n"${rawInput.trim()}"`,
+        config: {
+          httpOptions: { timeout: 15000 },
+          systemInstruction,
+          thinkingConfig: { thinkingLevel: attempt.thinkingLevel },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              mainPrompt: { type: Type.STRING, description: 'Cohesive master cinematic video prompt.' },
+              negativePrompt: { type: Type.STRING, description: 'Artifacts, distortions, and unwanted elements to exclude.' },
+              cameraMovement: { type: Type.STRING, description: 'Specific camera rig motion (e.g., slow dolly-in, orbital Steadicam).' },
+              cameraAngle: { type: Type.STRING, description: 'Framing and focal angle (e.g., low-angle 35mm anamorphic).' },
+              motionIntensity: {
+                type: Type.STRING,
+                enum: ['subtle', 'moderate', 'dynamic', 'intense'],
+              },
+              lighting: { type: Type.STRING, description: 'Key, fill, rim lighting and atmospheric mood.' },
+              visualStyle: { type: Type.STRING, description: 'Color grade, film stock, texture, and visual aesthetic.' },
+              sceneDescription: { type: Type.STRING, description: 'Detailed beat-by-beat physical action inside the shot.' },
+              characterConsistency: { type: Type.STRING, description: 'Wardrobe, facial features, and identity anchor details.' },
+              productConsistency: { type: Type.STRING, description: 'Material finish, silhouette, and brand detail preservation.' },
+              background: { type: Type.STRING, description: 'Set architecture, depth layers, and environmental atmosphere.' },
+              soundInstructions: { type: Type.STRING, description: 'Ambient score, foley sound design, and dialogue cues.' },
+            },
+            required: [
+              'mainPrompt',
+              'negativePrompt',
+              'cameraMovement',
+              'cameraAngle',
+              'motionIntensity',
+              'lighting',
+              'visualStyle',
+              'sceneDescription',
+              'characterConsistency',
+              'productConsistency',
+              'background',
+              'soundInstructions',
+            ],
+          },
+        },
+      });
+
+      const rawText = (response.text ?? '').trim();
+      if (!rawText) {
+        throw new Error('Gemini returned an empty prompt enhancement response.');
+      }
+      return JSON.parse(rawText) as AdvancedPromptSpec;
+    } catch (err) {
+      lastErr = err;
+      if (i < attempts.length - 1 && isTransientOrUnavailable(err)) {
+        await sleep(400 * (i + 1));
+        continue;
+      }
+      throw new Error(formatGeminiErrorMessage(err, 'text'));
+    }
   }
-  const parsed = JSON.parse(rawText) as AdvancedPromptSpec;
-  return parsed;
+
+  throw new Error(formatGeminiErrorMessage(lastErr, 'text'));
 }
 
 export interface PlannedScene {
@@ -130,49 +208,72 @@ export async function planStoryboardScenesWithGemini(
   const avgDuration = Math.floor(totalDurationSeconds / sceneCount);
   const remainder = totalDurationSeconds - avgDuration * sceneCount;
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents:
-      `Break the following video brief into exactly ${sceneCount} sequential storyboard scenes for a ${totalDurationSeconds}-second production. ` +
-      `Each scene must preserve visual, character, and lighting continuity from the previous scene so individual AI video clips can be stitched seamlessly with FFmpeg.\n\n` +
-      `Brief: ${buildUnifiedVideoPrompt(spec)}`,
-    config: {
-      systemInstruction:
-        'You are a lead storyboard supervisor. Output structured JSON containing an array of sequential scenes with clear continuity.',
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.ARRAY,
-        items: {
-          type: Type.OBJECT,
-          properties: {
-            sceneIndex: { type: Type.INTEGER },
-            title: { type: Type.STRING },
-            prompt: { type: Type.STRING },
-            cameraDirection: { type: Type.STRING },
-            lightingNote: { type: Type.STRING },
-            soundCue: { type: Type.STRING },
-          },
-          required: ['sceneIndex', 'title', 'prompt', 'cameraDirection', 'lightingNote', 'soundCue'],
-        },
-      },
-    },
-  });
+  const attempts: Array<{ model: string; thinkingLevel: ThinkingLevel }> = [
+    { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW },
+    { model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL },
+    { model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL },
+  ];
 
-  const rawText = (response.text ?? '[]').trim();
-  const parsed = JSON.parse(rawText) as Array<Omit<PlannedScene, 'durationSeconds'>>;
-  if (!Array.isArray(parsed) || parsed.length === 0) {
-    throw new Error('Failed to generate storyboard scenes from Gemini.');
+  let lastErr: unknown;
+  for (let i = 0; i < attempts.length; i++) {
+    const attempt = attempts[i];
+    try {
+      const response = await ai.models.generateContent({
+        model: attempt.model,
+        contents:
+          `Break the following video brief into exactly ${sceneCount} sequential storyboard scenes for a ${totalDurationSeconds}-second production. ` +
+          `Each scene must preserve visual, character, and lighting continuity from the previous scene so individual AI video clips can be stitched seamlessly with FFmpeg.\n\n` +
+          `Brief: ${buildUnifiedVideoPrompt(spec)}`,
+        config: {
+          httpOptions: { timeout: 15000 },
+          systemInstruction:
+            'You are a lead storyboard supervisor. Output structured JSON containing an array of sequential scenes with clear continuity.',
+          thinkingConfig: { thinkingLevel: attempt.thinkingLevel },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                sceneIndex: { type: Type.INTEGER },
+                title: { type: Type.STRING },
+                prompt: { type: Type.STRING },
+                cameraDirection: { type: Type.STRING },
+                lightingNote: { type: Type.STRING },
+                soundCue: { type: Type.STRING },
+              },
+              required: ['sceneIndex', 'title', 'prompt', 'cameraDirection', 'lightingNote', 'soundCue'],
+            },
+          },
+        },
+      });
+
+      const rawText = (response.text ?? '[]').trim();
+      const parsed = JSON.parse(rawText) as Array<Omit<PlannedScene, 'durationSeconds'>>;
+      if (!Array.isArray(parsed) || parsed.length === 0) {
+        throw new Error('Failed to generate storyboard scenes from Gemini.');
+      }
+
+      return parsed.slice(0, sceneCount).map((item, idx) => ({
+        sceneIndex: idx + 1,
+        title: item.title || `Scene ${idx + 1}`,
+        durationSeconds: idx === 0 ? avgDuration + remainder : avgDuration,
+        prompt: item.prompt,
+        cameraDirection: item.cameraDirection,
+        lightingNote: item.lightingNote,
+        soundCue: item.soundCue,
+      }));
+    } catch (err) {
+      lastErr = err;
+      if (i < attempts.length - 1 && isTransientOrUnavailable(err)) {
+        await sleep(600 * (i + 1));
+        continue;
+      }
+      throw new Error(formatGeminiErrorMessage(err, 'text'));
+    }
   }
 
-  return parsed.slice(0, sceneCount).map((item, idx) => ({
-    sceneIndex: idx + 1,
-    title: item.title || `Scene ${idx + 1}`,
-    durationSeconds: idx === 0 ? avgDuration + remainder : avgDuration,
-    prompt: item.prompt,
-    cameraDirection: item.cameraDirection,
-    lightingNote: item.lightingNote,
-    soundCue: item.soundCue,
-  }));
+  throw new Error(formatGeminiErrorMessage(lastErr, 'text'));
 }
 
 function mapOmniDuration(seconds: number): string {
@@ -218,51 +319,55 @@ export async function generateClipWithGeminiOmni(
 
   const aspectRatio = input.aspectRatio === '9:16' ? '9:16' : '16:9';
 
-  const interaction = await ai.interactions.create(
-    {
-      model: 'gemini-omni-1.2-flash',
-      input: interactionInput,
-      ...(input.previousInteractionId
-        ? { previous_interaction_id: input.previousInteractionId }
-        : {}),
-      background: false,
-      store: true,
-      stream: false,
-      response_format: {
-        type: 'video',
-        aspect_ratio: aspectRatio,
-        duration: mapOmniDuration(input.durationSeconds),
-        resolution: mapOmniResolution(input.resolution),
+  try {
+    const interaction = await ai.interactions.create(
+      {
+        model: 'gemini-omni-1.2-flash',
+        input: interactionInput,
+        ...(input.previousInteractionId
+          ? { previous_interaction_id: input.previousInteractionId }
+          : {}),
+        background: false,
+        store: true,
+        stream: false,
+        response_format: {
+          type: 'video',
+          aspect_ratio: aspectRatio,
+          duration: mapOmniDuration(input.durationSeconds),
+          resolution: mapOmniResolution(input.resolution),
+        },
       },
-    },
-    { timeout: 300000 }
-  );
+      { timeout: 300000 }
+    );
 
-  const videoPart = interaction.output_video;
-  if (videoPart?.data) {
-    return {
-      buffer: Buffer.from(videoPart.data, 'base64'),
-      mimeType: videoPart.mime_type || 'video/mp4',
-      interactionId: interaction.id ?? null,
-      providerMeta: `gemini-omni-1.2-flash (${aspectRatio}, ${mapOmniResolution(input.resolution)})`,
-    };
-  }
-
-  if (videoPart?.uri) {
-    const resp = await fetch(videoPart.uri);
-    if (!resp.ok) {
-      throw new Error(`Failed to download generated video from Gemini URI (${resp.status}).`);
+    const videoPart = interaction.output_video;
+    if (videoPart?.data) {
+      return {
+        buffer: Buffer.from(videoPart.data, 'base64'),
+        mimeType: videoPart.mime_type || 'video/mp4',
+        interactionId: interaction.id ?? null,
+        providerMeta: `gemini-omni-1.2-flash (${aspectRatio}, ${mapOmniResolution(input.resolution)})`,
+      };
     }
-    const arrayBuf = await resp.arrayBuffer();
-    return {
-      buffer: Buffer.from(arrayBuf),
-      mimeType: videoPart.mime_type || 'video/mp4',
-      interactionId: interaction.id ?? null,
-      providerMeta: `gemini-omni-1.2-flash URI download`,
-    };
-  }
 
-  throw new Error(
-    'Google Omni Flash completed without returning video bytes. Verify your GEMINI_API_KEY has paid tier access for gemini-omni-1.2-flash.'
-  );
+    if (videoPart?.uri) {
+      const resp = await fetch(videoPart.uri);
+      if (!resp.ok) {
+        throw new Error(`Failed to download generated video from Gemini URI (${resp.status}).`);
+      }
+      const arrayBuf = await resp.arrayBuffer();
+      return {
+        buffer: Buffer.from(arrayBuf),
+        mimeType: videoPart.mime_type || 'video/mp4',
+        interactionId: interaction.id ?? null,
+        providerMeta: `gemini-omni-1.2-flash URI download`,
+      };
+    }
+
+    throw new Error(
+      'Google Omni Flash completed without returning video bytes. Verify your GEMINI_API_KEY has paid tier access for gemini-omni-1.2-flash.'
+    );
+  } catch (err) {
+    throw new Error(formatGeminiErrorMessage(err, 'video'));
+  }
 }
