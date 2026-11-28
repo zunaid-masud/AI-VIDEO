@@ -1,0 +1,6 @@
+{
+  "name": "PIXORA AI",
+  "description": "PIXORA AI — Create Beyond Imagination. Full-stack AI video generation platform with multi-scene storyboards, FFmpeg timeline editor, modular AI provider hub, and international EN/BN workspace.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
